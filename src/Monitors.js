@@ -191,14 +191,10 @@ async function handleMonitorMessage(data) {
                 canEnrichCapabilities: !!(data.fullRefresh && shouldEnrichCapabilities())
             })
         } else if (data.type === "readKnownBrightness") {
-            const { brightness, unreadable } = await readKnownBrightness({
-                readDDC: data.readDDC,
-                includeFeatures: data.includeFeatures
-            })
+            const brightness = await readKnownBrightness()
             process.send({
                 type: 'knownBrightness',
                 brightness,
-                unreadable,
                 requestId: data.requestId
             })
         } else if (data.type === "enrichMonitorCapabilities") {
@@ -225,10 +221,10 @@ async function handleMonitorMessage(data) {
             if (hadSoftwareBrightness && !settings?.useSoftwareBrightnessFallback) restoreSoftwareBrightness();
 
             // Overrides
-            applyMethodOverride("disableAppleStudio", value => appleStudioUnavailable = value)
-            applyMethodOverride("disableWMIC", value => wmicUnavailable = (value || !wmicExists()))
-            applyMethodOverride("disableWMI", value => wmiFailed = value)
-            applyMethodOverride("disableWin32", value => win32Failed = value)
+            if (settings?.disableAppleStudio) appleStudioUnavailable = true;
+            if (settings?.disableWMIC) wmicUnavailable = true;
+            if (settings?.disableWMI) wmiFailed = true;
+            if (settings?.disableWin32) win32Failed = true;
 
         } else if (data.type === "ddcBrightnessVCPs") {
             const changedMonitors = changedFeatureMonitorIds(
@@ -237,14 +233,12 @@ async function handleMonitorMessage(data) {
             )
             ddcBrightnessVCPs = data.ddcBrightnessVCPs
             invalidateFeatureSnapshots(changedMonitors)
-            // Update brightnessType for monitors whose VCP override changed. This
-            // message is sent on every settings change, and everything else keeps
-            // the code detected for it (0x13, 0x6B, ...) rather than 0x10.
-            if (monitors && changedMonitors.size) {
+            // Update brightnessType for all monitors when user changes VCP settings
+            if (monitors) {
                 for (const hwid2 in monitors) {
                     if (monitors[hwid2].type === "ddcci") {
                         const hwid = monitors[hwid2].hwid
-                        if (hwid && changedMonitors.has(hwid[1])) {
+                        if (hwid) {
                             if (ddcBrightnessVCPs[hwid[1]]) {
                                 // Custom VCP code set - use it (already parsed as int in electron.js)
                                 const vcpCode = ddcBrightnessVCPs[hwid[1]]
@@ -255,8 +249,7 @@ async function handleMonitorMessage(data) {
                                     monitors[hwid2].brightnessType = 0x10
                                 }
                             } else {
-                                // Override removed - reset to default (0x10 = 16)
-                                // until the refresh that follows detects it again
+                                // No custom VCP - reset to default (0x10 = 16)
                                 monitors[hwid2].brightnessType = 0x10
                             }
                         }
@@ -417,6 +410,77 @@ function withDDCSentinel(stage, monitor, operation) {
 // A graceful exit mid-operation isn't crash evidence.
 process.on('exit', ddcSentinelEnd)
 
+//
+// Firmware quirk: some monitors answer a VCP 0x10 (luminance) read with
+// current = 0 and max = 1, yet accept writes over the real 0-100 range.
+// For these displays the read is ignored: max is forced to 100 and the
+// current level is tracked app-side (seeded with 50, persisted to disk).
+//
+const BRIGHTNESS_QUIRK_IDS = ["EDR0030"]         // hwid[1] of the display
+const BRIGHTNESS_QUIRK_NAMES = ["EGM24F120PV"]   // friendly name (monitor objects only)
+const BRIGHTNESS_QUIRK_DEFAULT = 50
+const quirkCachePath = sentinelPathModule.join(sentinelDir, "ddc-brightness-cache.json")
+let quirkBrightnessCache = {}
+let quirkCacheTimer = false
+
+// ref: "\\\\?\\DISPLAY#EDR0030#5&..." string, hwid array, or monitor object
+function quirkIdString(ref) {
+    if (!ref) return ""
+    if (typeof ref === "string") return ref
+    if (Array.isArray(ref)) return ref.join("#")
+    return (Array.isArray(ref.hwid) ? ref.hwid.join("#") : (ref.id || ""))
+}
+
+function isBrightnessQuirkMonitor(ref) {
+    const id = quirkIdString(ref).toUpperCase()
+    if (BRIGHTNESS_QUIRK_IDS.some(q => id.indexOf(q) >= 0)) return true
+    const name = (typeof ref === "object" && !Array.isArray(ref) ? ref?.name : "") || ""
+    return BRIGHTNESS_QUIRK_NAMES.some(q => name.toUpperCase().indexOf(q) >= 0)
+}
+
+function quirkKey(ref) {
+    const parts = quirkIdString(ref).split("#")
+    return parts[2] || parts[parts.length - 1]
+}
+
+function loadQuirkBrightnessCache() {
+    try {
+        if (sentinelFs.existsSync(quirkCachePath)) {
+            quirkBrightnessCache = JSON.parse(sentinelFs.readFileSync(quirkCachePath, "utf8")) || {}
+        }
+    } catch (e) {
+        quirkBrightnessCache = {}
+    }
+}
+
+function saveQuirkBrightnessCacheNow() {
+    if (quirkCacheTimer) { clearTimeout(quirkCacheTimer); quirkCacheTimer = false }
+    try {
+        sentinelFs.writeFileSync(quirkCachePath, JSON.stringify(quirkBrightnessCache))
+    } catch (e) {
+        console.log("Couldn't save brightness cache", e)
+    }
+}
+
+function getQuirkBrightness(ref) {
+    const value = quirkBrightnessCache[quirkKey(ref)]
+    return (Number.isFinite(value) ? value : BRIGHTNESS_QUIRK_DEFAULT)
+}
+
+// Returns the clamped 0-100 value that was stored.
+function setQuirkBrightness(ref, value) {
+    const level = Math.max(0, Math.min(100, Math.round(Number(value))))
+    if (!Number.isFinite(level)) return getQuirkBrightness(ref)
+    quirkBrightnessCache[quirkKey(ref)] = level
+    // Sliders fire constantly, so debounce the disk write
+    if (quirkCacheTimer) clearTimeout(quirkCacheTimer)
+    quirkCacheTimer = setTimeout(saveQuirkBrightnessCacheNow, 500)
+    return level
+}
+
+loadQuirkBrightnessCache()
+process.on('exit', () => { if (quirkCacheTimer) saveQuirkBrightnessCacheNow() })
+
 let monitors = false
 let monitorNames = []
 let monitorsAppleStudio = {}
@@ -431,28 +495,6 @@ let localization = {}
 let canUseWmiBridge = false
 
 let ddcBrightnessVCPs = {}
-
-// Displays the user excluded from DDC/CI entirely. A display whose DDC
-// channel never responds (e.g. behind a one-way optical HDMI cable or a
-// DDC-stripping adapter) stalls every request for seconds inside the
-// graphics driver and degrades the shared I2C/AUX bus for all displays,
-// so these must never be probed at all.
-function getDDCBlockedKeys() {
-    const disableDDCDisplays = settings?.disableDDCDisplays || {}
-    return Object.keys(disableDDCDisplays).filter(key => disableDDCDisplays[key])
-}
-
-// Accepts a monitor id/path string, or a monitor object with id/hwid.
-// Settings keys are instance IDs (e.g. "4&abc123&0&UID1234"), which appear
-// verbatim inside every form of display id used here.
-function isDDCBlocked(monitor) {
-    if (!monitor) return false
-    const monitorString = (typeof monitor === "string"
-        ? monitor
-        : (monitor.id || (Array.isArray(monitor.hwid) ? monitor.hwid.join("#") : "")))
-    if (!monitorString) return false
-    return getDDCBlockedKeys().some(key => monitorString.indexOf(key) >= 0)
-}
 
 function featureSnapshotKey(monitor) {
     return Array.isArray(monitor?.hwid) ? monitor.hwid.join("#") : false
@@ -500,18 +542,6 @@ function applyFeatureSnapshots(foundMonitors) {
     }
 }
 
-// Each method's flag is also set when the method fails or is missing, so turning
-// a setting back off only clears the flag if the setting is what set it.
-const userDisabledMethods = new Set()
-function applyMethodOverride(setting, setDisabled) {
-    if (settings?.[setting]) {
-        userDisabledMethods.add(setting)
-        setDisabled(true)
-    } else if (userDisabledMethods.delete(setting)) {
-        setDisabled(false)
-    }
-}
-
 function changedFeatureMonitorIds(previous = {}, next = {}) {
     const ids = new Set()
     const settingGroups = [
@@ -540,11 +570,6 @@ function invalidateFeatureSnapshots(monitorIds) {
     }
 }
 
-// Milliseconds since a process.hrtime.bigint() start time, keeping whole seconds
-function elapsedMS(startTime) {
-    return Number(process.hrtime.bigint() - startTime) / 1000000
-}
-
 let busyLevel = 0
 refreshMonitors = async (fullRefresh = false, ddcciType = "default", alwaysSendUpdate = false) => {
     try {
@@ -564,30 +589,25 @@ refreshMonitors = async (fullRefresh = false, ddcciType = "default", alwaysSendU
             if (useCapabilityEnrichment) applyFeatureSnapshots(foundMonitors)
             monitors = foundMonitors
         } else {
-            let startTime = process.hrtime.bigint()
+            let startTime = process.hrtime()
 
             // DDC/CI
             try {
                 if (settings?.getDDCBrightnessUpdates) {
                     if(!getDDCCI()) {
-                        const rescanStart = process.hrtime.bigint()
                         ddcci._refresh(
                             (shouldEnrichCapabilities() ? "fast" : determineDDCCIMethod()),
                             true,
-                            !settings.disableHighLevel,
-                            getDDCBlockedKeys()
+                            !settings.disableHighLevel
                         )
-                        console.log(`DDC/CI rescan: ${elapsedMS(rescanStart)}ms`)
                     }
                     for (const hwid2 in monitors) {
                         if (monitors[hwid2].type === "ddcci" && monitors[hwid2].brightnessType) {
-                            const monitorStart = process.hrtime.bigint()
                             const monitor = await getBrightnessDDC(monitors[hwid2])
                             monitors[hwid2] = monitor
-                            console.log(`getBrightnessDDC(${hwid2}): ${elapsedMS(monitorStart)}ms`)
                         }
                     }
-                    console.log(`getBrightnessDDC() Total: ${elapsedMS(startTime)}ms`)
+                    console.log(`getBrightnessDDC() Total: ${process.hrtime(startTime)[1] / 1000000}ms`)
                 }
             } catch (e) {
                 console.log("\x1b[41m" + "getBrightnessDDC() failed!" + "\x1b[0m", e)
@@ -650,32 +670,24 @@ refreshMonitors = async (fullRefresh = false, ddcciType = "default", alwaysSendU
     return monitors
 }
 
-// Read the current brightness of the displays already known, for animated
-// time adjustments, flyout opens and hotkeys. This deliberately avoids
-// rediscovering displays and scanning capabilities. Those remain the
-// responsibility of a normal monitor refresh.
-//   readDDC: read DDC/CI monitors (callers pass the "Get current brightness" setting)
-//   includeFeatures: "shown" also reads the DDC/CI features shown in the flyout
-// Monitors that couldn't be read are reported, instead of falling back to old values.
-async function readKnownBrightness({ readDDC = true, includeFeatures = false } = {}) {
-    if (!monitors) return { brightness: {}, unreadable: [] }
+// Read only the values needed to accurately apply an animated time adjustment.
+// This deliberately avoids rediscovering displays, scanning capabilities, or
+// refreshing feature values. Those operations remain the responsibility of a
+// normal monitor refresh.
+async function readKnownBrightness() {
+    if (!monitors) return {}
 
-    const startTime = process.hrtime.bigint()
     const result = {}
     const unreadableMonitorIds = new Set()
-    const monitorsWithFeatures = new Set()
 
     try {
         for (const hwid2 in monitors) {
             const monitor = monitors[hwid2]
-            if (!readDDC || monitor.type !== "ddcci" || !monitor.brightnessType) continue
+            if (monitor.type !== "ddcci" || !monitor.brightnessType) continue
 
-            const monitorStart = process.hrtime.bigint()
-            const refreshedMonitor = await getBrightnessDDC(monitor, includeFeatures, true)
-            console.log(`readKnownBrightness DDC/CI (${hwid2}): ${elapsedMS(monitorStart)}ms`)
+            const refreshedMonitor = await getBrightnessDDC(monitor, false, true)
             if (!refreshedMonitor.brightnessReadFailed) {
                 monitors[hwid2] = refreshedMonitor
-                if (includeFeatures) monitorsWithFeatures.add(refreshedMonitor.id)
             } else {
                 unreadableMonitorIds.add(monitor.id)
             }
@@ -735,13 +747,9 @@ async function readKnownBrightness({ readDDC = true, includeFeatures = false } =
             sdrLevel: monitor.sdrLevel,
             hdr: monitor.hdr
         }
-        if (monitorsWithFeatures.has(monitor.id) && monitor.features) {
-            result[monitor.id].features = monitor.features
-        }
     }
 
-    console.log(`readKnownBrightness() Total: ${elapsedMS(startTime)}ms${unreadableMonitorIds.size ? `, unreadable: ${[...unreadableMonitorIds].join(", ")}` : ""}`)
-    return { brightness: result, unreadable: [...unreadableMonitorIds] }
+    return result
 }
 
 // Accurate and Auto scans publish a usable Fast result before requesting
@@ -759,7 +767,7 @@ async function enrichMonitorCapabilities() {
 
         for (const monitor of monitorsToEnrich) {
             const id = monitor?.deviceKey
-            if (!id || monitorReports[id] || unstableDDC[id] || isDDCBlocked(id)) continue
+            if (!id || monitorReports[id] || unstableDDC[id]) continue
 
             try {
                 const reportRaw = withDDCSentinel("capabilities", id, () =>
@@ -857,17 +865,9 @@ getAllMonitors = async (ddcciMethod = "default", coreOnly = false) => {
             // A timed-out DDC scan must not trigger another DDC probe. Use the
             // standard luminance VCP as the high-level API's placeholder so
             // downstream feature and display-type handling remains valid.
-            // A DDC-blocked display must not be probed for one either.
-            const brightnessType = isDDCBlocked(id)
-                ? false
-                : featureScanTimedOut
-                    ? (canUseHighLevelBrightness ? 0x10 : false)
-                    : (ddcciSupported || ddcBrightnessVCPs?.[hwid?.[1]]
-                        ? await determineBrightnessVCPCode(id)
-                        // DDC/CI validation already failed for this display (e.g. an
-                        // internal panel), so probing brightness VCPs only produces
-                        // device errors. Fall back to the high-level placeholder.
-                        : (canUseHighLevelBrightness ? 0x10 : false))
+            const brightnessType = featureScanTimedOut
+                ? (canUseHighLevelBrightness ? 0x10 : false)
+                : await determineBrightnessVCPCode(id)
 
             let ddcciInfo = {
                 id: id,
@@ -896,6 +896,11 @@ getAllMonitors = async (ddcciMethod = "default", coreOnly = false) => {
             // Force lower max brightness for testing
             if(brightness?.[1]) {
                 if(settings.debugForceBrightnessMax) brightness[1] = settings.debugForceBrightnessMax
+            }
+
+            // Firmware quirk: ignore the bogus [0, 1] read. Max is 100, current is app-side.
+            if (isBrightnessQuirkMonitor(id)) {
+                brightness = [getQuirkBrightness(id), 100]
             }
 
             if(brightness) {
@@ -1256,30 +1261,10 @@ function hasInternalPanel() {
     return Object.values(monitorsWin32 || {}).some(monitor => INTERNAL_CONNECTORS.indexOf(monitor?.connector) >= 0)
 }
 
-// A failed bridge call is often temporary (WMI busy at logon or after an
-// update), so the bridge is only given up on after repeated failures, and only
-// when WMIC is actually there to take over. wmiFailed also gates setBrightness,
-// so latching it without a fallback would trade a fast write path for nothing.
-const BRIDGE_FAILURE_LIMIT = 3
-function noteBridgeFailure(what, failures) {
-    if (failures >= BRIDGE_FAILURE_LIMIT && !wmicUnavailable && !wmiFailed) {
-        wmiFailed = true
-        console.log(`${what} failed ${failures} times. Falling back to WMIC.`)
-    }
-}
-
-// Lists internal displays via the preferred available WMI method. WMIC is
-// tried on every failed bridge listing, so a fallback doesn't have to wait
-// for the bridge to be given up on.
-let bridgeListingFailures = 0
+// Lists internal displays via the preferred available WMI method.
 getMonitorsInternal = async () => {
     if (canUseWmiBridgeNow()) {
-        const monitors = await getMonitorsWMI()
-        if (monitors) {
-            bridgeListingFailures = 0
-            return monitors
-        }
-        noteBridgeFailure("getMonitorsWMI()", ++bridgeListingFailures)
+        return await getMonitorsWMI()
     }
     if (!wmicUnavailable) {
         return await getMonitorsWMIC()
@@ -1288,10 +1273,14 @@ getMonitorsInternal = async () => {
 }
 
 // Reads internal display brightness via the preferred available WMI method.
-// Only failures for a real internal panel count towards giving up on the
-// bridge, since desktops have nothing to read. WMIC is tried on every failed
-// read for one.
+// The bridge reports the same failure for a broken WMI stack, a machine with no
+// internal panel, and a query that simply timed out, so a single failure isn't
+// enough to demote it. WMIC is tried on every failed read for a real internal
+// panel, but the bridge is only given up on after repeated failures, and only
+// when WMIC is actually there to take over. wmiFailed also gates setBrightness,
+// so latching it without a fallback would trade a fast write path for nothing.
 let bridgeBrightnessFailures = 0
+const BRIDGE_BRIGHTNESS_FAILURE_LIMIT = 3
 getBrightnessInternal = async () => {
     if (canUseWmiBridgeNow()) {
         const brightness = await getBrightnessWMI()
@@ -1300,17 +1289,14 @@ getBrightnessInternal = async () => {
             return brightness
         }
 
-        // Nothing reports brightness through WMI (OEM-controlled or OLED panels,
-        // desktops). Not a failure, and WMIC would query the same class.
-        if (brightness === null) {
-            bridgeBrightnessFailures = 0
-            return false
-        }
-
         // No internal panel to read. Expected on desktops, so leave WMIC alone.
         if (!hasInternalPanel()) return brightness
 
-        noteBridgeFailure("getBrightnessWMI() for an internal panel", ++bridgeBrightnessFailures)
+        bridgeBrightnessFailures++
+        if (bridgeBrightnessFailures >= BRIDGE_BRIGHTNESS_FAILURE_LIMIT && !wmicUnavailable) {
+            wmiFailed = true
+            console.log(`getBrightnessWMI() failed ${bridgeBrightnessFailures} times for an internal panel. Falling back to WMIC.`)
+        }
     }
     if (!wmicUnavailable) {
         return await getBrightnessWMIC()
@@ -1319,21 +1305,24 @@ getBrightnessInternal = async () => {
 }
 
 let wmiFailed = false
-// Resolves false when the bridge couldn't list displays at all, so
-// getMonitorsInternal() can fall back. An empty object is a successful listing.
-// There is no timeout: the native call blocks, so one could never fire before
-// it returns.
 getMonitorsWMI = () => {
     return new Promise(async (resolve, reject) => {
         const foundMonitors = {}
         try {
+            const timeout = setTimeout(() => { wmiFailed = true; console.log("getMonitorsWMI Timed out."); reject({}) }, 4000)
             const wmiMonitors = await wmibridge.getMonitors();
 
             if (wmiMonitors.failed) {
                 // Something went wrong
                 console.log("\x1b[41m" + "Recieved FAILED response from getMonitors()" + "\x1b[0m")
-                resolve(false)
-                return
+                // The bridge is the primary source for the internal display, so a hard
+                // failure here must flip wmiFailed. Otherwise the WMIC fallback is never
+                // reached, since the 4s timeout above can't fire during the blocking
+                // native call. getBrightnessWMI() deliberately does NOT do this: a failed
+                // response there is normal on desktops with no internal panel.
+                wmiFailed = true
+                clearTimeout(timeout)
+                resolve(foundMonitors)
             } else {
                 // Sort through results
                 for (let monitorHWID in wmiMonitors) {
@@ -1357,6 +1346,7 @@ getMonitorsWMI = () => {
 
                     foundMonitors[hwid[2]] = wmiInfo
                 }
+                clearTimeout(timeout)
             }
         } catch (e) {
             console.log(`getMonitorsWMI: Failed to get all monitors.`)
@@ -1434,7 +1424,7 @@ getFeaturesDDC = (ddcciMethod = "accurate", coreOnly = false) => {
 
             // Sometimes the handles returned are NULL, so we should try again.
             let tmpDdcciMonitors = withDDCSentinel("refresh", false, () =>
-                ddcci.getAllMonitors(ddcciMethod, true, !settings.disableHighLevel, getDDCBlockedKeys())
+                ddcci.getAllMonitors(ddcciMethod, true, !settings.disableHighLevel)
             )
             if(tmpDdcciMonitors) {
                 let doRetry = false
@@ -1448,7 +1438,7 @@ getFeaturesDDC = (ddcciMethod = "accurate", coreOnly = false) => {
                     console.log(`DDC/CI results contain a null handle (${doRetry?.deviceKey}). Trying again.`)
                     await wait(200)
                     tmpDdcciMonitors = withDDCSentinel("refresh", false, () =>
-                        ddcci.getAllMonitors(ddcciMethod, true, !settings.disableHighLevel, getDDCBlockedKeys())
+                        ddcci.getAllMonitors(ddcciMethod, true, !settings.disableHighLevel)
                     )
                     for(const monitor of tmpDdcciMonitors) {
                         if(monitor.handleIsValid === false) {
@@ -1521,7 +1511,6 @@ getFeaturesDDC = (ddcciMethod = "accurate", coreOnly = false) => {
 
 checkMonitorFeatures = async (monitor, skipCache = false, ddcciMethod = "accurate", shouldAbort = () => false) => {
     const features = {}
-    if (isDDCBlocked(monitor)) return features;
     try {
         const hwid = monitor.split("#")
 
@@ -1595,7 +1584,6 @@ checkMonitorFeatures = async (monitor, skipCache = false, ddcciMethod = "accurat
 }
 
 determineBrightnessVCPCode = async (monitor) => {
-    if(isDDCBlocked(monitor)) return false;
     const hwid = monitor.split("#")
     if(ddcBrightnessVCPs?.[hwid[1]]) {
         return parseInt(ddcBrightnessVCPs[hwid[1]])
@@ -1615,8 +1603,6 @@ determineBrightnessVCPCode = async (monitor) => {
     return false
 }
 
-// Resolves false when the read failed, and null when it worked but no display
-// reports brightness through WMI.
 getBrightnessWMI = () => {
     // Request WMI monitors.
     return new Promise(async (resolve, reject) => {
@@ -1626,7 +1612,7 @@ getBrightnessWMI = () => {
             if (monitor.failed) {
                 // Something went wrong
                 clearTimeout(timeout)
-                resolve(monitor.unsupported ? null : false)
+                resolve(false)
             } else {
                 let hwid = readInstanceName(monitor.InstanceName)
                 hwid[2] = hwid[2].split("_")[0]
@@ -1666,15 +1652,18 @@ getBrightnessDDC = (monitorObj, includeFeatures = true, reportReadFailure = fals
             const timeout = setTimeout(() => { console.log("getBrightnessDDC Timed out."); reject({}) }, 8000)
             const ddcciPath = monitor.hwid.join("#")
 
-            // If brightness is not supported, or DDC/CI is blocked, stop
-            if (!monitor?.brightnessType || isDDCBlocked(ddcciPath)) {
+            // If brightness is not supported, stop
+            if (!monitor?.brightnessType) {
                 clearTimeout(timeout)
                 resolve(monitor)
                 return false
             }
 
             // Determine / get brightness
-            let brightnessValues = await checkVCP(ddcciPath, monitor.brightnessType, false, !reportReadFailure)
+            // Firmware quirk: don't read from the display at all, use the app-side cache.
+            let brightnessValues = (isBrightnessQuirkMonitor(ddcciPath)
+                ? [getQuirkBrightness(ddcciPath), 100]
+                : await checkVCP(ddcciPath, monitor.brightnessType, false, !reportReadFailure))
             const brightnessReadFailed = !brightnessValues
 
             // If something goes wrong and there are previous values, use those
@@ -1702,17 +1691,12 @@ getBrightnessDDC = (monitorObj, includeFeatures = true, reportReadFailure = fals
             // Unnormalize brightness
             monitor.brightness = normalizeBrightness(monitor.brightness, true, monitor.min, monitor.max)
 
-            // Get custom DDC/CI features. "shown" skips linked features,
-            // which follow brightness and aren't shown in the flyout.
+            // Get custom DDC/CI features
             const settingsFeatures = settings?.monitorFeatures?.[monitor.hwid[1]]
-            const featuresSettings = settings?.monitorFeaturesSettings?.[monitor.hwid[1]]
             if(includeFeatures && settingsFeatures) {
                 for(const vcp in settingsFeatures) {
                     if(vcp == monitor.brightnessType) {
                         continue; // Skip brightness
-                    }
-                    if(includeFeatures === "shown" && featuresSettings?.[vcp]?.linked) {
-                        continue;
                     }
                     if(settingsFeatures[vcp]) {
                         monitor.features[vcpStr(vcp)] = await checkVCP(monitor.id, parseInt(vcp))
@@ -1779,6 +1763,11 @@ function setBrightness(brightness, id) {
                         console.log(`Couldn't set software brightness for monitor ${monitor.id}`)
                         return false
                     }
+                } else if (monitor.type === "ddcci" && isBrightnessQuirkMonitor(monitor)) {
+                    // Raw 0-100 write via low-level VCP (skip the high-level API, which
+                    // would be bounded by the bogus max of 1), and remember the level.
+                    const level = setQuirkBrightness(monitor, brightness)
+                    setVCP(monitor.hwid.join("#"), monitor.brightnessType || 0x10, level)
                 } else if(!settings.disableHighLevel && monitor.highLevelSupported?.brightness && !hasCustomBrightnessVCP) {
                     setHighLevelBrightness(monitor.hwid.join("#"), brightness)
                 } else {
@@ -1794,9 +1783,6 @@ function setBrightness(brightness, id) {
             }
         } else {
             let monitor = Object.values(monitors).find(mon => mon.type == "wmi")
-            // WMI only takes whole levels, and the bridge rejects anything else.
-            // Normalization and calibration usually produce fractions.
-            brightness = Math.round(Math.max(0, Math.min(100, Number(brightness))))
             monitor.brightness = brightness
             monitor.brightnessRaw = brightness
             if (canUseWmiBridgeNow()) {
@@ -1867,10 +1853,14 @@ async function checkIfVCPSupported(monitor, code) {
 async function checkVCP(monitor, code, skipCacheWrite = false, useCachedOnError = true) {
     const vcpString = vcpStr(code)
     if(!code || code == "0x0") return false;
-    if(isDDCBlocked(monitor)) return false;
     try {
         let result = ddcci._getVCP(monitor, parseInt(vcpString))
-        if (code === 96) return getMonitorInputs(monitor, result[0])
+        // Firmware quirk: the read above still proves 0x10 is supported, but its
+        // value ([0, 1]) is garbage. Substitute the app-side level and a max of 100.
+        if (vcpString === "0x10" && isBrightnessQuirkMonitor(monitor)) {
+            result = [getQuirkBrightness(monitor), 100]
+        }
+        if (code === 96) return ddcci.getMonitorInputs(monitor)
         if (!skipCacheWrite) {
             if (!vcpCache[monitor]) vcpCache[monitor] = {};
             vcpCache[monitor]["vcp_" + vcpString] = result
@@ -1891,32 +1881,12 @@ async function checkVCP(monitor, code, skipCacheWrite = false, useCachedOnError 
     }
 }
 
-// Input lists come from the capabilities string the last refresh left in the
-// native cache, so no refresh is needed for a monitor it found. The list is only
-// rebuilt when flushvcp cleared it after the handles were opened.
-function getMonitorInputs(monitor, currentInput) {
-    try {
-        return ddcci.getMonitorInputs(monitor, currentInput)
-    } catch (e) {
-        if (!e?.message?.startsWith("Monitor not found")) throw e
-    }
-    withDDCSentinel("refresh", false, () =>
-        ddcci._refresh(
-            (shouldEnrichCapabilities() ? "accurate" : determineDDCCIMethod()),
-            true,
-            !settings.disableHighLevel,
-            getDDCBlockedKeys()
-        )
-    )
-    return ddcci.getMonitorInputs(monitor, currentInput)
-}
-
 async function setVCP(monitor, code, value) {
-    if(isDDCBlocked(monitor)) return false;
     if(busyLevel > 0) while(busyLevel > 0) { await wait(100) } // Wait until no longer busy
     try {
         const vcpString = vcpStr(code)
         let result = ddcci._setVCP(monitor, code, (value * 1))
+        if (vcpString === "0x10" && isBrightnessQuirkMonitor(monitor)) setQuirkBrightness(monitor, value);
         if (vcpCache[monitor]?.["vcp_" + vcpString]) {
             vcpCache[monitor]["vcp_" + vcpString][0] = (value * 1)
         }
@@ -1934,8 +1904,7 @@ async function setVCP(monitor, code, value) {
     }
 }
 
-async function getHighLevelBrightness(monitor) {
-    if(isDDCBlocked(monitor)) return false;
+async function getHighLevelBrightness(monitor) {   
     try {
         let result = ddcci._getHighLevelBrightness(monitor)
         return result
@@ -1946,8 +1915,7 @@ async function getHighLevelBrightness(monitor) {
 }
 
 async function setHighLevelBrightness(monitor, value) {
-    if(isDDCBlocked(monitor)) return false;
-    if(busyLevel > 0) while(busyLevel > 0) { await wait(100) } // Wait until no longer busy
+    if(busyLevel > 0) while(busyLevel > 0) { await wait(100) } // Wait until no longer busy   
     try {
         let result = ddcci._setHighLevelBrightness(monitor, value)
         return result
@@ -2036,13 +2004,9 @@ let wmicUnavailable = false
 let wmi = false
 // WMIC.exe lives in the Wbem folder under System32. It is absent on Windows 11
 // builds where the deprecated feature is removed, or turned off as an optional feature.
-function getWMICPath() {
-    const systemRoot = process.env.SystemRoot || process.env.windir || "C:\\Windows"
-    return systemRoot + "\\System32\\Wbem\\WMIC.exe"
-}
-
 function wmicExists() {
-    return require('fs').existsSync(getWMICPath())
+    const systemRoot = process.env.SystemRoot || process.env.windir || "C:\\Windows"
+    return require('fs').existsSync(systemRoot + "\\System32\\Wbem\\WMIC.exe")
 }
 
 // WMIC
@@ -2059,12 +2023,11 @@ function getWMIC() {
             WmiClient = require('wmi-client');
         } else {
             let path = process.argv.find((val) => { return (val.indexOf("--apppath=") >= 0) }).substring(10)
-            WmiClient = require(require('path').join(path, '../app.asar.unpacked/node_modules/wmi-client'));
+            WmiClient = require(require('path').join(path, '../node_modules/wmi-client'));
         }
         wmi = new WmiClient({
             host: 'localhost',
-            namespace: '\\\\root\\WMI',
-            wmic: getWMICPath() // Run the file that was checked, not whichever "wmic" is on PATH
+            namespace: '\\\\root\\WMI'
         });
         return true;
     } catch (e) {
@@ -2239,7 +2202,7 @@ testDDCCIMethods = async () => {
 
         let startTime = process.hrtime.bigint()
         const accurateResults = withDDCSentinel("method-test", false, () =>
-            ddcci.getAllMonitors("accurate", false, true, getDDCBlockedKeys())
+            ddcci.getAllMonitors("accurate", false)
         )
         const accurateIDs = []
         const accurateFeatures = []
@@ -2259,7 +2222,7 @@ testDDCCIMethods = async () => {
     
         startTime = process.hrtime.bigint()
         const fastResults = withDDCSentinel("method-test", false, () =>
-            ddcci.getAllMonitors("fast", false, true, getDDCBlockedKeys())
+            ddcci.getAllMonitors("fast", false)
         )
         const fastIDs = []
         const fastFeatures = []
